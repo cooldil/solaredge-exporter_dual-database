@@ -99,42 +99,55 @@ async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname,
         return
     logger.info('Database opened and initialized')
 
+    # Single persistent Modbus client reused across all read_regs calls
+    modbus_client = ModbusTcpClient(args.inverter_ip, port=args.inverter_port, timeout=10.0)
+    _connect_failures = 0
+
+    async def ensure_connected():
+        nonlocal _connect_failures
+        if modbus_client.is_socket_open():
+            return True
+        if _connect_failures > 0:
+            backoff = min(5 * (2 ** (_connect_failures - 1)), 60)
+            logger.warning(f'Inverter connection failed {_connect_failures} time(s); waiting {backoff}s before reconnecting...')
+            await asyncio.sleep(backoff)
+        if modbus_client.connect():
+            if _connect_failures > 0:
+                logger.info('Reconnected to inverter.')
+            _connect_failures = 0
+            return True
+        _connect_failures += 1
+        logger.error(f'Failed to connect to inverter (attempt {_connect_failures})')
+        return False
+
     async def read_regs(addr: int, count: int, section: str):
         """Read holding registers with reconnect and error handling."""
-            # Connect to the solaredge inverter
-        client = ModbusTcpClient(args.inverter_ip, port=args.inverter_port, timeout=10.0)
-        client.connect()
+        nonlocal _connect_failures
+        if not await ensure_connected():
+            return None
         try:
             # Measure request latency for this section
             with modbus_req_latency_sec.labels(section=section).time():
-                rb = client.read_holding_registers(addr, count=count, device_id=args.unitid)
+                rb = modbus_client.read_holding_registers(addr, count=count, device_id=args.unitid)
 
             if rb.isError():
                 logger.error(f'Modbus error in section {section}: {rb}')
                 modbus_send_errors.labels(section=section).inc()
-                try:
-                    client.close()
-                except Exception:
-                    pass
-                await asyncio.sleep(3)
-                if not client.connect():
-                    logger.warning(f'Failed to reconnect to inverter after Modbus error in {section}')
+                modbus_client.close()
+                _connect_failures += 1
                 return None
-                
-            client.close()
+
+            _connect_failures = 0
             return rb.registers
 
         except Exception as e:
             logger.error(f'Modbus I/O exception in section {section}: {e}')
             modbus_recv_errors.labels(section=section).inc()
             try:
-                client.close()
+                modbus_client.close()
             except Exception:
                 pass
-            await asyncio.sleep(3)
-            # Attempt reconnection
-            if not client.connect():
-                logger.warning(f'Failed to reconnect to inverter after exception in {section}')
+            _connect_failures += 1
             return None
 
     # Read the common blocks on the Inverter
