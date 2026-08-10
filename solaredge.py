@@ -255,10 +255,10 @@ async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname,
                     print(' Max Discharge Peak Power: ' + str(BMaxDischargePeakPower))
                     if x==mbbatteries:
                         print('*' * 60)
-                    connflag = True
+                    battflag = True
                 else:
                     continue
-            if connflag:
+            if battflag:
                 break
 
     # Start the loop for collecting the metrics...
