@@ -30,6 +30,16 @@ modbus_req_latency_sec = Histogram('modbus_request_latency_seconds', 'ReadHoldin
 
 ############################################################
 
+def battery_string_for_log(value):
+    """Format a Modbus string for startup logs; unprintable bytes as \\xNN."""
+    out = []
+    for ch in value:
+        if ch.isprintable():
+            out.append(ch)
+        else:
+            out.append('\\x%02x' % ord(ch))
+    return ''.join(out)
+
 def publish_metrics(dictobj, objtype, metriclabel, meternum=0, legacysupport=False):
 
     global datapoint
@@ -232,7 +242,7 @@ async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname,
                     BVersion = ModbusClientMixin.convert_from_registers(reg_block[32:48], ModbusClientMixin.DATATYPE.STRING, word_order="big")
                     BSerialNumber = ModbusClientMixin.convert_from_registers(reg_block[48:64], ModbusClientMixin.DATATYPE.STRING, word_order="big")
                     BDeviceAddress = ModbusClientMixin.convert_from_registers([reg_block[64]], ModbusClientMixin.DATATYPE.UINT16, word_order="big")
-                    # skip reg_block[65] (2 bytes)
+                    BSunSpecDID = ModbusClientMixin.convert_from_registers([reg_block[65]], ModbusClientMixin.DATATYPE.UINT16, word_order="big")
                     BRatedEnergy = ModbusClientMixin.convert_from_registers(reg_block[66:68], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
                     BMaxChargePower = ModbusClientMixin.convert_from_registers(reg_block[68:70], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
                     BMaxDischargePower = ModbusClientMixin.convert_from_registers(reg_block[70:72], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
@@ -243,11 +253,12 @@ async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname,
                     print('*' * 60)
                     print('* Battery ' + str(x) + ' Info')
                     print('*' * 60)
-                    print(' Manufacturer: ' + BManufacturer)
-                    print(' Model: ' + BModel)
-                    print(' Version: ' + BVersion)
-                    print(' Serial Number: ' + BSerialNumber)
+                    print(' Manufacturer: ' + battery_string_for_log(BManufacturer))
+                    print(' Model: ' + battery_string_for_log(BModel))
+                    print(' Version: ' + battery_string_for_log(BVersion))
+                    print(' Serial Number: ' + battery_string_for_log(BSerialNumber))
                     print(' ModBus ID: ' + str(BDeviceAddress))
+                    print(' SunSpec DID: ' + str(BSunSpecDID))
                     print(' Rated Energy: ' + str(BRatedEnergy))
                     print(' Max Charge Power: ' + str(BMaxChargePower))
                     print(' Max Discharge Power: ' + str(BMaxDischargePower))
