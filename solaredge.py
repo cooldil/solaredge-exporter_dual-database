@@ -79,7 +79,7 @@ def publish_metrics(dictobj, objtype, metriclabel, meternum=0, legacysupport=Fal
 ############################################################
 
 
-async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname, legacysupport, uname, passw):
+async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname, legacysupport, uname, passw, once=False):
     global client
     global datapoint
     global reg_block
@@ -198,6 +198,7 @@ async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname,
                 if x==3:
                     reg_block = await read_regs(40471, 65, f"meter_info_{x}")
                 if reg_block:
+                    logger.debug(f'meter_info_{x} raw reg_block: {reg_block}')
                     MManufacturer = ModbusClientMixin.convert_from_registers(reg_block[0:16], ModbusClientMixin.DATATYPE.STRING, word_order="big")
                     MModel = ModbusClientMixin.convert_from_registers(reg_block[16:32], ModbusClientMixin.DATATYPE.STRING, word_order="big")
                     MOption = ModbusClientMixin.convert_from_registers(reg_block[32:40], ModbusClientMixin.DATATYPE.STRING, word_order="big")
@@ -237,6 +238,7 @@ async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname,
                 if x==3:
                     reg_block = await read_regs(58368, 76, f"battery_info_{x}")
                 if reg_block:
+                    logger.debug(f'battery_info_{x} raw reg_block: {reg_block}')
                     BManufacturer = ModbusClientMixin.convert_from_registers(reg_block[0:16], ModbusClientMixin.DATATYPE.STRING, word_order="big")
                     BModel = ModbusClientMixin.convert_from_registers(reg_block[16:32], ModbusClientMixin.DATATYPE.STRING, word_order="big")
                     BVersion = ModbusClientMixin.convert_from_registers(reg_block[32:48], ModbusClientMixin.DATATYPE.STRING, word_order="big")
@@ -507,6 +509,8 @@ async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname,
                     # SunSpec DID
                     fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[0]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                     fooName = 'M_SunSpec_DID'
+                    if fooVal >= 65535:
+                        logger.warning(f'Meter {x} SunSpec DID read back as 0xFFFF ("not implemented") — the inverter is not currently reporting live data for this meter over Modbus, even though its identification block was found. Check the meter configuration in SetApp (Site Communication > Modbus/Meter).')
                     dictM[fooName] = fooVal if fooVal < 65535 else 0.0
                     # SunSpec Length
                     fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[1]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
@@ -796,6 +800,10 @@ async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname,
         except Exception as e:
             logger.error(f'Unhandled exception: {e}')
 
+        if once:
+            logger.info('Single poll cycle complete (--once); exiting.')
+            break
+
         await asyncio.sleep(period)
 
 if __name__ == '__main__':
@@ -814,9 +822,10 @@ if __name__ == '__main__':
     parser.add_argument('--legacy_support', type=bool, default=False, help='Set to true so Meter 1 prometheus metrics start with "M_" vs "M1_"')
     parser.add_argument('inverter_ip', metavar='SolarEdge IP', help='IP address of the SolarEdge inverter to monitor')
     parser.add_argument('--debug', '-d', action='count')
+    parser.add_argument('--once', action='store_true', help='Run a single poll cycle and exit, instead of looping every --interval seconds (useful for interactive debugging)')
     args = parser.parse_args()
 
-    logging.basicConfig()
+    logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
     if args.debug and args.debug >= 1:
         logging.getLogger('solaredge').setLevel(logging.DEBUG)
 
@@ -832,4 +841,4 @@ if __name__ == '__main__':
     start_http_server(args.prometheus_exporter_port)
     #define_prometheus_metrics(args.meters)
     logger.debug('Running eventloop')
-    asyncio.run(write_to_influx(args.influx_server, args.influx_port, args.meters, args.batteries, args.interval, args.influx_database, args.legacy_support, args.influx_user, args.influx_pass))
+    asyncio.run(write_to_influx(args.influx_server, args.influx_port, args.meters, args.batteries, args.interval, args.influx_database, args.legacy_support, args.influx_user, args.influx_pass, args.once))
