@@ -3,14 +3,14 @@ import argparse
 import datetime
 import logging
 
-from aiohttp import ClientConnectionError
-from pyModbusTCP.client import ModbusClient
-from pymodbus.constants import Endian
-from pymodbus.payload import BinaryPayloadDecoder
+from pymodbus.client import ModbusTcpClient
+from pymodbus.client.mixin import ModbusClientMixin
 import asyncio
-from aioinflux import InfluxDBClient, InfluxDBWriteError
+from influxdb_client import InfluxDBClient, Point
+from influxdb_client.client.write_api import SYNCHRONOUS
 from prometheus_client import Gauge
 from prometheus_client import start_http_server
+from prometheus_client import Counter, Histogram
 
 datapoint = {
     'measurement': 'SolarEdge',
@@ -22,13 +22,29 @@ promInv = {}
 promMeter = {}
 logger = logging.getLogger('solaredge')
 
+# Prometheus counters/histogram for Modbus I/O health
+modbus_send_errors = Counter('modbus_send_errors_total', 'Modbus send() failures', ['section'])
+modbus_recv_errors = Counter('modbus_recv_errors_total', 'Modbus recv() failures', ['section'])
+modbus_timeouts    = Counter('modbus_timeouts_total', 'Modbus timeouts', ['section'])
+modbus_req_latency_sec = Histogram('modbus_request_latency_seconds', 'ReadHoldingRegisters latency', ['section'])
+
 ############################################################
+
+def battery_string_for_log(value):
+    """Format a Modbus string for startup logs; unprintable bytes as \\xNN."""
+    out = []
+    for ch in value:
+        if ch.isprintable():
+            out.append(ch)
+        else:
+            out.append('\\x%02x' % ord(ch))
+    return ''.join(out)
 
 def publish_metrics(dictobj, objtype, metriclabel, meternum=0, legacysupport=False):
 
     global datapoint
 
-    if objtype == 'inverter':
+    if objtype == 'inverter' or objtype == 'battery':
         global promInv
         for key, value in dictobj.items():
             # InfluxDB metrics
@@ -58,12 +74,12 @@ def publish_metrics(dictobj, objtype, metriclabel, meternum=0, legacysupport=Fal
                     promMeter[metricname].set(value)
                 else:
                     promMeter[metricname] = Gauge(metricname, metricname + ' - ' + metriclabel)
-                    promMeter[metricname].set(value)               
-                   
+                    promMeter[metricname].set(value)
+                  
 ############################################################
 
 
-async def write_to_influx(dbhost, dbport, mbmeters, period, dbname, legacysupport):
+async def write_to_influx(dbhost, dbport, mbmeters, mbbatteries, period, dbname, legacysupport, uname, passw, once=False):
     global client
     global datapoint
     global reg_block
@@ -74,28 +90,87 @@ async def write_to_influx(dbhost, dbport, mbmeters, period, dbname, legacysuppor
         return float('%.2f' % floatval)
 
     try:
-        solar_client = InfluxDBClient(host=dbhost, port=dbport, db=dbname)
-        await solar_client.create_database(db=dbname)
-    except ClientConnectionError as e:
+        url = f"http://{dbhost}:{dbport}"
+        solar_client = InfluxDBClient(url=url, org="-", token=f"{uname}:{passw}")
+        write_api = solar_client.write_api(write_options=SYNCHRONOUS)
+        bucket = dbname
+
+        def write_point(datapoint):
+            p = Point(datapoint["measurement"])
+            for k, v in datapoint.get("fields", {}).items():
+                p = p.field(k, v)
+            for k, v in datapoint.get("tags", {}).items():
+                p = p.tag(k, v)
+            if "time" in datapoint:
+                p = p.time(datapoint["time"])
+            write_api.write(bucket=bucket, record=p)
+    except Exception as e:
         logger.error(f'Error during connection to InfluxDb {dbhost}: {e}')
         return
     logger.info('Database opened and initialized')
-    
-    # Connect to the solaredge inverter
-    client = ModbusClient(args.inverter_ip, port=args.inverter_port, unit_id=args.unitid, auto_open=True)
-    
+
+    # Single persistent Modbus client reused across all read_regs calls
+    modbus_client = ModbusTcpClient(args.inverter_ip, port=args.inverter_port, timeout=10.0)
+    _connect_failures = 0
+
+    async def ensure_connected():
+        nonlocal _connect_failures
+        if modbus_client.is_socket_open():
+            return True
+        if _connect_failures > 0:
+            backoff = min(5 * (2 ** (_connect_failures - 1)), 60)
+            logger.warning(f'Inverter connection failed {_connect_failures} time(s); waiting {backoff}s before reconnecting...')
+            await asyncio.sleep(backoff)
+        if modbus_client.connect():
+            if _connect_failures > 0:
+                logger.info('Reconnected to inverter.')
+            _connect_failures = 0
+            return True
+        _connect_failures += 1
+        logger.error(f'Failed to connect to inverter (attempt {_connect_failures})')
+        return False
+
+    async def read_regs(addr: int, count: int, section: str):
+        """Read holding registers with reconnect and error handling."""
+        nonlocal _connect_failures
+        if not await ensure_connected():
+            return None
+        try:
+            # Measure request latency for this section
+            with modbus_req_latency_sec.labels(section=section).time():
+                rb = modbus_client.read_holding_registers(addr, count=count, device_id=args.unitid)
+
+            if rb.isError():
+                logger.error(f'Modbus error in section {section}: {rb}')
+                modbus_send_errors.labels(section=section).inc()
+                modbus_client.close()
+                _connect_failures += 1
+                return None
+
+            _connect_failures = 0
+            return rb.registers
+
+        except Exception as e:
+            logger.error(f'Modbus I/O exception in section {section}: {e}')
+            modbus_recv_errors.labels(section=section).inc()
+            try:
+                modbus_client.close()
+            except Exception:
+                pass
+            _connect_failures += 1
+            return None
+
     # Read the common blocks on the Inverter
     while True:
         reg_block = {}
-        reg_block = client.read_holding_registers(40004, 65)
+        reg_block = await read_regs(40004, 65, "inv_info")
         if reg_block:
-            decoder = BinaryPayloadDecoder.fromRegisters(reg_block, byteorder=Endian.Big, wordorder=Endian.Big)
-            InvManufacturer = decoder.decode_string(32).decode('UTF-8') #decoder.decode_32bit_float(),
-            InvModel = decoder.decode_string(32).decode('UTF-8') #decoder.decode_32bit_int(),
-            Invfoo = decoder.decode_string(16).decode('UTF-8')
-            InvVersion = decoder.decode_string(16).decode('UTF-8') #decoder.decode_bits()
-            InvSerialNumber = decoder.decode_string(32).decode('UTF-8')
-            InvDeviceAddress = decoder.decode_16bit_uint()
+            InvManufacturer = ModbusClientMixin.convert_from_registers(reg_block[0:16], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+            InvModel = ModbusClientMixin.convert_from_registers(reg_block[16:32], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+            Invfoo = ModbusClientMixin.convert_from_registers(reg_block[32:40], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+            InvVersion = ModbusClientMixin.convert_from_registers(reg_block[40:48], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+            InvSerialNumber = ModbusClientMixin.convert_from_registers(reg_block[48:64], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+            InvDeviceAddress = ModbusClientMixin.convert_from_registers([reg_block[64]], ModbusClientMixin.DATATYPE.UINT16, word_order="big")
 
             print('*' * 60)
             print('* Inverter Info')
@@ -107,14 +182,7 @@ async def write_to_influx(dbhost, dbport, mbmeters, period, dbname, legacysuppor
             print(' ModBus ID: ' + str(InvDeviceAddress))
             break
         else:
-            # Error during data receive
-            if client.last_error() == 2:
-                logger.error(f'Failed to connect to SolarEdge inverter {client.host()}!')
-            elif client.last_error() == 3 or client.last_error() == 4:
-                logger.error('Send or receive error!')
-            elif client.last_error() == 5:
-                logger.error('Timeout during send or receive operation!')
-            await asyncio.sleep(period)
+            continue
 
     # Read the common blocks on the meter/s (if present)
     connflag = False
@@ -124,19 +192,19 @@ async def write_to_influx(dbhost, dbport, mbmeters, period, dbname, legacysuppor
             for x in range(1, mbmeters+1):
                 reg_block = {}
                 if x==1:
-                    reg_block = client.read_holding_registers(40123, 65)
+                    reg_block = await read_regs(40123, 65, f"meter_info_{x}")
                 if x==2:
-                    reg_block = client.read_holding_registers(40297, 65)
+                    reg_block = await read_regs(40297, 65, f"meter_info_{x}")
                 if x==3:
-                    reg_block = client.read_holding_registers(40471, 65)       
+                    reg_block = await read_regs(40471, 65, f"meter_info_{x}")
                 if reg_block:
-                    decoder = BinaryPayloadDecoder.fromRegisters(reg_block, byteorder=Endian.Big, wordorder=Endian.Big)
-                    MManufacturer = decoder.decode_string(32).decode('UTF-8') #decoder.decode_32bit_float(),
-                    MModel = decoder.decode_string(32).decode('UTF-8') #decoder.decode_32bit_int(),
-                    MOption = decoder.decode_string(16).decode('UTF-8')
-                    MVersion = decoder.decode_string(16).decode('UTF-8') #decoder.decode_bits()
-                    MSerialNumber = decoder.decode_string(32).decode('UTF-8')
-                    MDeviceAddress = decoder.decode_16bit_uint()
+                    logger.debug(f'meter_info_{x} raw reg_block: {reg_block}')
+                    MManufacturer = ModbusClientMixin.convert_from_registers(reg_block[0:16], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+                    MModel = ModbusClientMixin.convert_from_registers(reg_block[16:32], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+                    MOption = ModbusClientMixin.convert_from_registers(reg_block[32:40], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+                    MVersion = ModbusClientMixin.convert_from_registers(reg_block[40:48], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+                    MSerialNumber = ModbusClientMixin.convert_from_registers(reg_block[48:64], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+                    MDeviceAddress = ModbusClientMixin.convert_from_registers([reg_block[64]], ModbusClientMixin.DATATYPE.UINT16, word_order="big")
                     fooLabel = MManufacturer.split('\x00')[0] + '(' + MSerialNumber.split('\x00')[0] + ')'
                     dictMeterLabel.append(fooLabel)
                     print('*' * 60)
@@ -152,15 +220,58 @@ async def write_to_influx(dbhost, dbport, mbmeters, period, dbname, legacysuppor
                         print('*' * 60)
                     connflag = True
                 else:
-                    # Error during data receive
-                    if client.last_error() == 2:
-                        logger.error(f'Failed to connect to SolarEdge inverter {client.host()}!')
-                    elif client.last_error() == 3 or client.last_error() == 4:
-                        logger.error('Send or receive error!')
-                    elif client.last_error() == 5:
-                        logger.error('Timeout during send or receive operation!')
-                    await asyncio.sleep(period)
+                    continue
             if connflag:
+                break
+
+    # Read the common blocks on the battery/s (if present)
+    battflag = False
+    if mbbatteries >= 1:
+        while True:
+            dictBattery = []
+            for x in range(1, mbbatteries+1):
+                reg_block = {}
+                if x==1:
+                    reg_block = await read_regs(57600, 76, f"battery_info_{x}")
+                if x==2:
+                    reg_block = await read_regs(57856, 76, f"battery_info_{x}")
+                if x==3:
+                    reg_block = await read_regs(58368, 76, f"battery_info_{x}")
+                if reg_block:
+                    logger.debug(f'battery_info_{x} raw reg_block: {reg_block}')
+                    BManufacturer = ModbusClientMixin.convert_from_registers(reg_block[0:16], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+                    BModel = ModbusClientMixin.convert_from_registers(reg_block[16:32], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+                    BVersion = ModbusClientMixin.convert_from_registers(reg_block[32:48], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+                    BSerialNumber = ModbusClientMixin.convert_from_registers(reg_block[48:64], ModbusClientMixin.DATATYPE.STRING, word_order="big")
+                    BDeviceAddress = ModbusClientMixin.convert_from_registers([reg_block[64]], ModbusClientMixin.DATATYPE.UINT16, word_order="big")
+                    BSunSpecDID = ModbusClientMixin.convert_from_registers([reg_block[65]], ModbusClientMixin.DATATYPE.UINT16, word_order="big")
+                    BRatedEnergy = ModbusClientMixin.convert_from_registers(reg_block[66:68], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    BMaxChargePower = ModbusClientMixin.convert_from_registers(reg_block[68:70], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    BMaxDischargePower = ModbusClientMixin.convert_from_registers(reg_block[70:72], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    BMaxChargePeakPower = ModbusClientMixin.convert_from_registers(reg_block[72:74], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    BMaxDischargePeakPower = ModbusClientMixin.convert_from_registers(reg_block[74:76], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooLabel = BManufacturer.split('\x00')[0] + '(' + BSerialNumber.split('\x00')[0] + ')'
+                    dictBattery.append(fooLabel)
+                    print('*' * 60)
+                    print('* Battery ' + str(x) + ' Info')
+                    print('*' * 60)
+                    print(' Manufacturer: ' + battery_string_for_log(BManufacturer))
+                    print(' Model: ' + battery_string_for_log(BModel))
+                    print(' Version: ' + battery_string_for_log(BVersion))
+                    print(' Serial Number: ' + battery_string_for_log(BSerialNumber))
+                    print(' ModBus ID: ' + str(BDeviceAddress))
+                    print(' SunSpec DID: ' + str(BSunSpecDID))
+                    print(' Rated Energy: ' + str(BRatedEnergy))
+                    print(' Max Charge Power: ' + str(BMaxChargePower))
+                    print(' Max Discharge Power: ' + str(BMaxDischargePower))
+                    print(' Max Charge Peak Power: ' + str(BMaxChargePeakPower))
+                    print(' Max Discharge Peak Power: ' + str(BMaxDischargePeakPower))
+                    if x==mbbatteries:
+                        print('*' * 60)
+                    battflag = True
+                else:
+                    continue
+            if battflag:
                 break
 
     # Start the loop for collecting the metrics...
@@ -168,7 +279,7 @@ async def write_to_influx(dbhost, dbport, mbmeters, period, dbname, legacysuppor
         try:
             reg_block = {}
             dictInv = {}
-            reg_block = client.read_holding_registers(40069, 50)
+            reg_block = await read_regs(40069, 50, "inverter")
             if reg_block:
                 # print(reg_block)
                 # reg_block[0] = Sun Spec DID
@@ -209,256 +320,135 @@ async def write_to_influx(dbhost, dbport, mbmeters, period, dbname, legacysuppor
                 # reg_block[38] = Inverter Operating State
                 # reg_block[39] = Inverter Status Code
                 datapoint = {
-                    'measurement': 'SolarEdge',
-                    'tags': {},
+                    'measurement': 'Inverter',
                     'fields': {}
                 }
                 logger.debug(f'inverter reg_block: {str(reg_block)}')
-                datapoint['tags']['inverter'] = str(1)
-
-                data = BinaryPayloadDecoder.fromRegisters(reg_block, byteorder=Endian.Big, wordorder=Endian.Big)
 
                 # SunSpec DID
-                # Register 40069
-                fooVal = trunc_float(data.decode_16bit_uint())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[0]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'SunSpec_DID'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal
-                else:
-                    dictInv[fooName] = 0.0
-
+                dictInv[fooName] = fooVal if fooVal < 65535 else 0.0
                 # SunSpec Length
-                # Register 40070
-                fooVal = trunc_float(data.decode_16bit_uint())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[1]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'SunSpec_Length'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal
-                else:
-                    dictInv[fooName] = 0.0
-                
+                dictInv[fooName] = fooVal if fooVal < 65535 else 0.0
+                # AC Current scale factor
+                ac_current_sf = ModbusClientMixin.convert_from_registers([reg_block[6]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                ac_current_sf = 10 ** ac_current_sf
                 # AC Current
-                data.skip_bytes(8)
-                # Register 40075
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-10)
-                # Register 40071-40074
-                fooVal = trunc_float(data.decode_16bit_uint())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[2]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_Current'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                fooVal = trunc_float(data.decode_16bit_uint())
+                dictInv[fooName] = fooVal * ac_current_sf if fooVal < 65535 else 0.0
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[3]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_CurrentA'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                fooVal = trunc_float(data.decode_16bit_uint())
+                dictInv[fooName] = fooVal * ac_current_sf if fooVal < 65535 else 0.0
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[4]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_CurrentB'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                fooVal = trunc_float(data.decode_16bit_uint())
+                dictInv[fooName] = fooVal * ac_current_sf if fooVal < 65535 else 0.0
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[5]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_CurrentC'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-
+                dictInv[fooName] = fooVal * ac_current_sf if fooVal < 65535 else 0.0
+                # AC Voltage scale factor
+                ac_voltage_sf = ModbusClientMixin.convert_from_registers([reg_block[13]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                ac_voltage_sf = 10 ** ac_voltage_sf
                 # AC Voltage
-                data.skip_bytes(14)
-                # Register 40082
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-14)
-                # Register 40077
-                fooVal = trunc_float(data.decode_16bit_uint())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[7]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_VoltageAB'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                fooVal = trunc_float(data.decode_16bit_uint())
+                dictInv[fooName] = fooVal * ac_voltage_sf if fooVal < 65535 else 0.0
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[8]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_VoltageBC'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                fooVal = trunc_float(data.decode_16bit_uint())
+                dictInv[fooName] = fooVal * ac_voltage_sf if fooVal < 65535 else 0.0
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[9]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_VoltageCA'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                fooVal = trunc_float(data.decode_16bit_uint())
+                dictInv[fooName] = fooVal * ac_voltage_sf if fooVal < 65535 else 0.0
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[10]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_VoltageAN'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                fooVal = trunc_float(data.decode_16bit_uint())
+                dictInv[fooName] = fooVal * ac_voltage_sf if fooVal < 65535 else 0.0
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[11]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_VoltageBN'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                fooVal = trunc_float(data.decode_16bit_uint())
+                dictInv[fooName] = fooVal * ac_voltage_sf if fooVal < 65535 else 0.0
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[12]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_VoltageCN'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-
+                dictInv[fooName] = fooVal * ac_voltage_sf if fooVal < 65535 else 0.0
+                # AC Power scale factor
+                ac_power_sf = ModbusClientMixin.convert_from_registers([reg_block[15]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                ac_power_sf = 10 ** ac_power_sf
                 # AC Power
-                data.skip_bytes(4)
-                # Register 40084
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-4)
-                # Register 40083
-                fooVal = trunc_float(data.decode_16bit_int())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[14]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                 fooName = 'AC_Power'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-
-               # AC Frequency
-                data.skip_bytes(4)
-                # Register 40086
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-4)
-                # Register 40085
-                fooVal = trunc_float(data.decode_16bit_uint())
+                dictInv[fooName] = fooVal * ac_power_sf if fooVal < 65535 else 0.0
+                # AC Frequency scale factor
+                ac_freq_sf = ModbusClientMixin.convert_from_registers([reg_block[17]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                ac_freq_sf = 10 ** ac_freq_sf
+                # AC Frequency
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[16]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'AC_Frequency'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-
+                dictInv[fooName] = fooVal * ac_freq_sf if fooVal < 65535 else 0.0
+                # AC Apparent Power scale factor
+                ac_va_sf = ModbusClientMixin.convert_from_registers([reg_block[19]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                ac_va_sf = 10 ** ac_va_sf
                 # AC Apparent Power
-                data.skip_bytes(4)
-                # Register 40088
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-4)
-                # Register 40087
-                fooVal = trunc_float(data.decode_16bit_int())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[18]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                 fooName = 'AC_VA'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                
+                dictInv[fooName] = fooVal * ac_va_sf if fooVal < 65535 else 0.0
+                # AC Reactive Power scale factor
+                ac_var_sf = ModbusClientMixin.convert_from_registers([reg_block[21]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                ac_var_sf = 10 ** ac_var_sf
                 # AC Reactive Power
-                data.skip_bytes(4)
-                # Register 40090
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-4)
-                # Register 40089
-                fooVal = trunc_float(data.decode_16bit_int())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[20]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                 fooName = 'AC_VAR'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                
+                dictInv[fooName] = fooVal * ac_var_sf if fooVal < 65535 else 0.0
+                # AC Power Factor scale factor
+                ac_pf_sf = ModbusClientMixin.convert_from_registers([reg_block[23]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                ac_pf_sf = 10 ** ac_pf_sf
                 # AC Power Factor
-                data.skip_bytes(4)
-                # Register 40092
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-4)
-                # Register 40091
-                fooVal = trunc_float(data.decode_16bit_int())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[22]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                 fooName = 'AC_PF'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-
+                dictInv[fooName] = fooVal * ac_pf_sf if fooVal < 65535 else 0.0
+                # AC Lifetime Energy scale factor
+                ac_wh_sf = ModbusClientMixin.convert_from_registers([reg_block[26]], ModbusClientMixin.DATATYPE.UINT16, word_order="big")
+                ac_wh_sf = 10 ** ac_wh_sf
                 # AC Lifetime Energy Production
-                data.skip_bytes(6)
-                # Register 40095
-                scalefactor = 10**data.decode_16bit_uint()
-                data.skip_bytes(-6)
-                # Register 40093
-                fooVal = trunc_float(data.decode_32bit_uint())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers(reg_block[24:26], ModbusClientMixin.DATATYPE.UINT32, word_order="big"))
                 fooName = 'AC_Energy_WH'
-                if fooVal < 4294967295:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                
+                dictInv[fooName] = fooVal * ac_wh_sf if fooVal < 4294967295 else 0.0
+                # DC Current scale factor
+                dc_current_sf = ModbusClientMixin.convert_from_registers([reg_block[28]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                dc_current_sf = 10 ** dc_current_sf
                 # DC Current
-                data.skip_bytes(4)
-                # Register 40097
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-4)
-                # Register 40096
-                fooVal = trunc_float(data.decode_16bit_uint())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[27]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'DC_Current'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-
+                dictInv[fooName] = fooVal * dc_current_sf if fooVal < 65535 else 0.0
+                # DC Voltage scale factor
+                dc_voltage_sf = ModbusClientMixin.convert_from_registers([reg_block[30]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                dc_voltage_sf = 10 ** dc_voltage_sf
                 # DC Voltage
-                data.skip_bytes(4)
-                # Register 40099
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-4)
-                # Register 40098
-                fooVal = trunc_float(data.decode_16bit_uint())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[29]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'DC_Voltage'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-
+                dictInv[fooName] = fooVal * dc_voltage_sf if fooVal < 65535 else 0.0
+                # DC Power scale factor
+                dc_power_sf = ModbusClientMixin.convert_from_registers([reg_block[32]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                dc_power_sf = 10 ** dc_power_sf
                 # DC Power
-                data.skip_bytes(4)
-                # Register 40101
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-4)
-                # Register 40100
-                fooVal = trunc_float(data.decode_16bit_int())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[31]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                 fooName = 'DC_Power'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                
-                # Inverter Temp 
-                data.skip_bytes(10)
-                # Register 40106
-                scalefactor = 10**data.decode_16bit_int()
-                data.skip_bytes(-8)
-                # Register 40103
-                fooVal = trunc_float(data.decode_16bit_int())
+                dictInv[fooName] = fooVal * dc_power_sf if fooVal < 65535 else 0.0
+                # Inverter temp scale factor
+                temp_sf = ModbusClientMixin.convert_from_registers([reg_block[37]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                temp_sf = 10 ** temp_sf
+                # Inverter temp
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[34]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                 fooName = 'Temp_Sink'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal * scalefactor
-                else:
-                    dictInv[fooName] = 0.0
-                
+                dictInv[fooName] = fooVal * temp_sf if fooVal < 65535 else 0.0
                 # Inverter Operating State
-                data.skip_bytes(6)
-                # Register 40107
-                fooVal = trunc_float(data.decode_16bit_uint())
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[38]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'Status'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal
-                else:
-                    dictInv[fooName] = 0.0
-                
-                # Inverter Operating Status Code
-                # Register 40108
-                fooVal = trunc_float(data.decode_16bit_uint())
+                dictInv[fooName] = fooVal if fooVal < 65535 else 0.0
+                # Inverter Status Code
+                fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[39]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                 fooName = 'Status_Vendor'
-                if fooVal < 65535:
-                    dictInv[fooName] = fooVal
-                else:
-                    dictInv[fooName] = 0.0
-
+                dictInv[fooName] = fooVal if fooVal < 65535 else 0.0
                 # Adding the ScaleFactor elements
                 dictInv['AC_Current_SF'] = 0.0
                 dictInv['AC_Voltage_SF'] = 0.0
@@ -472,28 +462,21 @@ async def write_to_influx(dbhost, dbport, mbmeters, period, dbname, legacysuppor
                 dictInv['DC_Voltage_SF'] = 0.0
                 dictInv['DC_Power_SF'] = 0.0
                 dictInv['Temp_SF'] = 0.0
-                
                 logger.debug(f'Inverter')
                 for j, k in dictInv.items():
                     logger.debug(f'  {j}: {k}')
-
                 publish_metrics(dictInv, 'inverter', '')
                 logger.debug('Done publishing inverter metrics...')
-                             
-                datapoint['time'] = str(datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat())
-
+                datapoint['time'] = str(datetime.datetime.now(datetime.UTC).isoformat())
                 logger.debug(f'Writing to Influx: {str(datapoint)}')
-                await solar_client.write(datapoint)
+                try:
+                    write_point(datapoint)
+                    logger.info('Wrote Inverter datapoint to Influx.')
+                except Exception as e:
+                    logger.error(f'Failed to write inverter data to InfluxDB: {e}')
 
             else:
-                # Error during data receive
-                if client.last_error() == 2:
-                    logger.error(f'Failed to connect to SolarEdge inverter {client.host()}!')
-                elif client.last_error() == 3 or client.last_error() == 4:
-                    logger.error('Send or receive error!')
-                elif client.last_error() == 5:
-                    logger.error('Timeout during send or receive operation!')
-                await asyncio.sleep(period)
+                continue
                     
             for x in range(1, mbmeters+1):
                 # Now loop through this for each meter that is attached.
@@ -503,390 +486,179 @@ async def write_to_influx(dbhost, dbport, mbmeters, period, dbname, legacysuppor
 
                 # Start point is different for each meter
                 if x==1:
-                    reg_block = client.read_holding_registers(40188, 105)
+                    reg_block = await read_regs(40188, 105, f"meter{x}")
                 if x==2:
-                    reg_block = client.read_holding_registers(40362, 105)
+                    reg_block = await read_regs(40362, 105, f"meter{x}")
                 if x==3:
-                    reg_block = client.read_holding_registers(40537, 105)
+                    reg_block = await read_regs(40537, 105, f"meter{x}")
+                # Guard for meter labels
+                if not dictMeterLabel or len(dictMeterLabel) < x:
+                    logger.error(f'Meter labels not initialized for meter {x}; skipping this read.')
+                    continue
                 if reg_block:
-                    # print(reg_block)
-                    # reg_block[0] = AC Total current value
-                    # reg_block[1] = AC Phase A current value
-                    # reg_block[2] = AC Phase B current value
-                    # reg_block[3] = AC Phase C current value
-                    # reg_block[4] = AC current scale factor
-                    # reg_block[5] = AC Phase Line (average) to N voltage value
-                    # reg_block[6] = AC Phase A to N voltage value
-                    # reg_block[7] = AC Phase B to N voltage value
-                    # reg_block[8] = AC Phase C to N voltage value
-                    # reg_block[9] = AC Phase Line to Line voltage value
-                    # reg_block[10] = AC Phase A to B voltage value
-                    # reg_block[11] = AC Phase B to C voltage value
-                    # reg_block[12] = AC Phase C to A voltage value
-                    # reg_block[13] = AC voltage scale factor
-                    # reg_block[14] = AC Frequency value
-                    # reg_block[15] = AC Frequency scale factor
-                    # reg_block[16] = Total Real Power
-                    # reg_block[17] = Phase A Real Power
-                    # reg_block[18] = Phase B Real Power
-                    # reg_block[19] = Phase C Real Power
-                    # reg_block[20] = Real Power scale factor
-                    # reg_block[21] = Total Apparent Power
-                    # reg_block[22] = Phase A Apparent Power
-                    # reg_block[23] = Phase B Apparent Power
-                    # reg_block[24] = Phase C Apparent Power
-                    # reg_block[25] = Apparent Power scale factor
-                    # reg_block[26] = Total Reactive Power
-                    # reg_block[27] = Phase A Reactive Power
-                    # reg_block[28] = Phase B Reactive Power
-                    # reg_block[29] = Phase C Reactive Power
-                    # reg_block[30] = Reactive Power scale factor
-                    # reg_block[31] = Average Power Factor
-                    # reg_block[32] = Phase A Power Factor
-                    # reg_block[33] = Phase B Power Factor
-                    # reg_block[34] = Phase C Power Factor
-                    # reg_block[35] = Power Factor scale factor
-                    # reg_block[36] = Total Exported Real Energy 
-                    # reg_block[38] = Phase A Exported Real Energy
-                    # reg_block[40] = Phase B Exported Real Energy
-                    # reg_block[42] = Phase C Exported Real Energy
-                    # reg_block[44] = Total Imported Real Energy
-                    # reg_block[46] = Phase A Imported Real Energy
-                    # reg_block[48] = Phase B Imported Real Energy
-                    # reg_block[50] = Phase C Imported Real Energy
-                    # reg_block[52] = Real Energy scale factor
-                    # reg_block[53] = Total Exported Real Energy 
-                    # reg_block[55] = Phase A Exported Real Energy
-                    # reg_block[57] = Phase B Exported Real Energy
-                    # reg_block[59] = Phase C Exported Real Energy
-                    # reg_block[61] = Total Imported Real Energy
-                    # reg_block[63] = Phase A Imported Real Energy
-                    # reg_block[65] = Phase B Imported Real Energy
-                    # reg_block[67] = Phase C Imported Real Energy
-                    # reg_block[69] = Real Energy scale factor
                     logger.debug(f'meter reg_block: {str(reg_block)}')
                 
                     # Set the Label to use for the Meter Metrics for Prometheus
                     metriclabel = dictMeterLabel[x-1]
                     # Clear data from inverter, otherwise we publish that again!
                     datapoint = {
-                        'measurement': 'SolarEdge',
-                        'tags': {
-                            'meter': dictMeterLabel[x-1]
-                        },
+                        'measurement': dictMeterLabel[x-1],
                         'fields': {}
                     }
                     
-                    data = BinaryPayloadDecoder.fromRegisters(reg_block, byteorder=Endian.Big, wordorder=Endian.Big)
-
                     # SunSpec DID
-                    # Register 40188
-                    fooVal = trunc_float(data.decode_16bit_uint())
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[0]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                     fooName = 'M_SunSpec_DID'
-                    if fooVal < 65535:
-                        dictM[fooName] = fooVal
-                    else:
-                        dictM[fooName] = 0.0
-
+                    if fooVal >= 65535:
+                        logger.warning(f'Meter {x} SunSpec DID read back as 0xFFFF ("not implemented") — the inverter is not currently reporting live data for this meter over Modbus, even though its identification block was found. Check the meter configuration in SetApp (Site Communication > Modbus/Meter).')
+                    dictM[fooName] = fooVal if fooVal < 65535 else 0.0
                     # SunSpec Length
-                    # Register 40070
-                    fooVal = trunc_float(data.decode_16bit_uint())
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[1]], ModbusClientMixin.DATATYPE.UINT16, word_order="big"))
                     fooName = 'M_SunSpec_Length'
-                    if fooVal < 65535:
-                        dictM[fooName] = fooVal
-                    else:
-                        dictM[fooName] = 0.0
-
+                    dictM[fooName] = fooVal if fooVal < 65535 else 0.0
+                    # AC Current scale factor
+                    m_ac_current_sf = ModbusClientMixin.convert_from_registers([reg_block[6]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                    m_ac_current_sf = 10 ** m_ac_current_sf
                     # AC Current
-                    data.skip_bytes(8)
-                    # Register 40194
-                    scalefactor = 10**data.decode_16bit_int()
-                    data.skip_bytes(-10)
-                    # Register 40190-40193
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[2]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_Current'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_current_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[3]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_CurrentA'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_current_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[4]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_CurrentB'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_current_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[5]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_CurrentC'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-
-                   # AC Voltage
-                    data.skip_bytes(18)
-                    # Register 40203
-                    scalefactor = 10**data.decode_16bit_int()
-                    data.skip_bytes(-18)
-                    # Register 40195-40202
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_current_sf if fooVal < 32768 else 0.0
+                    # AC Voltage scale factor
+                    m_ac_voltage_sf = ModbusClientMixin.convert_from_registers([reg_block[15]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                    m_ac_voltage_sf = 10 ** m_ac_voltage_sf
+                    # AC Voltage
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[7]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VoltageLN'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_voltage_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[8]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VoltageAN'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_voltage_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[9]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VoltageBN'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_voltage_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[10]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VoltageCN'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_voltage_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[11]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VoltageLL'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_voltage_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[12]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VoltageAB'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_voltage_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[13]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VoltageBC'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_voltage_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[14]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VoltageCA'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-
+                    dictM[fooName] = fooVal * m_ac_voltage_sf if fooVal < 32768 else 0.0
+                    # AC Frequency scale factor
+                    m_ac_freq_sf = ModbusClientMixin.convert_from_registers([reg_block[17]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                    m_ac_freq_sf = 10 ** m_ac_freq_sf
                     # AC Frequency
-                    data.skip_bytes(4)
-                    # Register 40205
-                    scalefactor = 10**data.decode_16bit_int()
-                    data.skip_bytes(-4)
-                    # Register 40204
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[16]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_Frequency'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    
+                    dictM[fooName] = fooVal * m_ac_freq_sf if fooVal < 32768 else 0.0
+                    # AC Real Power scale factor
+                    m_ac_power_sf = ModbusClientMixin.convert_from_registers([reg_block[22]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                    m_ac_power_sf = 10 ** m_ac_power_sf
                     # AC Real Power
-                    data.skip_bytes(10)
-                    # Register 40210
-                    scalefactor = 10**data.decode_16bit_int()
-                    data.skip_bytes(-10)
-                    # Register 40206-40209
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[18]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_Power'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_power_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[19]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_Power_A'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_power_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[20]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_Power_B'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_power_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[21]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_Power_C'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    
+                    dictM[fooName] = fooVal * m_ac_power_sf if fooVal < 32768 else 0.0
+                    # AC Apparent Power scale factor
+                    m_ac_va_sf = ModbusClientMixin.convert_from_registers([reg_block[27]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                    m_ac_va_sf = 10 ** m_ac_va_sf
                     # AC Apparent Power
-                    data.skip_bytes(10)
-                    # Register 40215
-                    scalefactor = 10**data.decode_16bit_int()
-                    data.skip_bytes(-10)
-                    # Register 40211-40214
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[23]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VA'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_va_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[24]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VA_A'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_va_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[25]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VA_B'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_va_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[26]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VA_C'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-
+                    dictM[fooName] = fooVal * m_ac_va_sf if fooVal < 32768 else 0.0
+                    # AC Reactive Power scale factor
+                    m_ac_var_sf = ModbusClientMixin.convert_from_registers([reg_block[32]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                    m_ac_var_sf = 10 ** m_ac_var_sf
                     # AC Reactive Power
-                    data.skip_bytes(10)
-                    # Register 40220
-                    scalefactor = 10**data.decode_16bit_int()
-                    data.skip_bytes(-10)
-                    # Register 40216-40219
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[28]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VAR'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_var_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[29]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VAR_A'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_var_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[30]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VAR_B'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_var_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[31]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_VAR_C'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-
+                    dictM[fooName] = fooVal * m_ac_var_sf if fooVal < 32768 else 0.0
+                    # AC Power Factor scale factor
+                    m_ac_pf_sf = ModbusClientMixin.convert_from_registers([reg_block[37]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                    m_ac_pf_sf = 10 ** m_ac_pf_sf
                     # AC Power Factor
-                    data.skip_bytes(10)
-                    # Register 40225
-                    scalefactor = 10**data.decode_16bit_int()
-                    data.skip_bytes(-10)
-                    # Register 40221-40224
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[33]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_PF'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_pf_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[34]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_PF_A'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_pf_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[35]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_PF_B'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_16bit_int())
+                    dictM[fooName] = fooVal * m_ac_pf_sf if fooVal < 32768 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers([reg_block[36]], ModbusClientMixin.DATATYPE.INT16, word_order="big"))
                     fooName = 'M_AC_PF_C'
-                    if fooVal < 32768:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-
+                    dictM[fooName] = fooVal * m_ac_pf_sf if fooVal < 32768 else 0.0
+                    # Real Energy scale factor
+                    m_energy_sf = ModbusClientMixin.convert_from_registers([reg_block[54]], ModbusClientMixin.DATATYPE.INT16, word_order="big")
+                    m_energy_sf = 10 ** m_energy_sf
                     # Accumulated AC Real Energy
-                    data.skip_bytes(34)
-                    # Register 40242
-                    scalefactor = 10**data.decode_16bit_int()
-                    data.skip_bytes(-34)
-                    # Register 40226-40240
-                    fooVal = trunc_float(data.decode_32bit_uint())
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers(reg_block[38:40], ModbusClientMixin.DATATYPE.UINT32, word_order="big"))
                     fooName = 'M_Exported'
-                    if fooVal < 4294967295:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_32bit_uint())
+                    dictM[fooName] = fooVal * m_energy_sf if fooVal < 4294967295 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers(reg_block[40:42], ModbusClientMixin.DATATYPE.UINT32, word_order="big"))
                     fooName = 'M_Exported_A'
-                    if fooVal < 4294967295:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_32bit_uint())
+                    dictM[fooName] = fooVal * m_energy_sf if fooVal < 4294967295 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers(reg_block[42:44], ModbusClientMixin.DATATYPE.UINT32, word_order="big"))
                     fooName = 'M_Exported_B'
-                    if fooVal < 4294967295:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_32bit_uint())
+                    dictM[fooName] = fooVal * m_energy_sf if fooVal < 4294967295 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers(reg_block[44:46], ModbusClientMixin.DATATYPE.UINT32, word_order="big"))
                     fooName = 'M_Exported_C'
-                    if fooVal < 4294967295:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_32bit_uint())
+                    dictM[fooName] = fooVal * m_energy_sf if fooVal < 4294967295 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers(reg_block[46:48], ModbusClientMixin.DATATYPE.UINT32, word_order="big"))
                     fooName = 'M_Imported'
-                    if fooVal < 4294967295:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_32bit_uint())
+                    dictM[fooName] = fooVal * m_energy_sf if fooVal < 4294967295 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers(reg_block[48:50], ModbusClientMixin.DATATYPE.UINT32, word_order="big"))
                     fooName = 'M_Imported_A'
-                    if fooVal < 4294967295:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_32bit_uint())
+                    dictM[fooName] = fooVal * m_energy_sf if fooVal < 4294967295 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers(reg_block[50:52], ModbusClientMixin.DATATYPE.UINT32, word_order="big"))
                     fooName = 'M_Imported_B'
-                    if fooVal < 4294967295:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                    fooVal = trunc_float(data.decode_32bit_uint())
+                    dictM[fooName] = fooVal * m_energy_sf if fooVal < 4294967295 else 0.0
+                    fooVal = trunc_float(ModbusClientMixin.convert_from_registers(reg_block[52:54], ModbusClientMixin.DATATYPE.UINT32, word_order="big"))
                     fooName = 'M_Imported_C'
-                    if fooVal < 4294967295:
-                        dictM[fooName] = fooVal * scalefactor
-                    else:
-                        dictM[fooName] = 0.0
-                   
-                    # Accumulated AC Apparent Energy
-                    #logger.debug(f'Apparent Energy SF: {str(np.int16(reg_block[69]))}')
-                    #scalefactor = np.float_power(10,np.int16(reg_block[69]))
-                    #datapoint['fields']['M_Exported_VA'] = trunc_float(((reg_block[53] << 16) + reg_block[54]) * scalefactor) 
-                    #datapoint['fields']['M_Exported_VA_A'] = trunc_float(((reg_block[55] << 16) + reg_block[56]) * scalefactor)
-                    #datapoint['fields']['M_Exported_VA_B'] = trunc_float(((reg_block[57] << 16) + reg_block[58]) * scalefactor)
-                    #datapoint['fields']['M_Exported_VA_C'] = trunc_float(((reg_block[59] << 16) + reg_block[60]) * scalefactor)
-                    #datapoint['fields']['M_Imported_VA'] = trunc_float(((reg_block[61] << 16) + reg_block[62]) * scalefactor)
-                    #datapoint['fields']['M_Imported_VA_A'] = trunc_float(((reg_block[63] << 16) + reg_block[64]) * scalefactor)
-                    #datapoint['fields']['M_Imported_VA_B'] = trunc_float(((reg_block[65] << 16) + reg_block[66]) * scalefactor)
-                    #datapoint['fields']['M_Imported_VA_C'] = trunc_float(((reg_block[67] << 16) + reg_block[68]) * scalefactor)
-
+                    dictM[fooName] = fooVal * m_energy_sf if fooVal < 4294967295 else 0.0
                     # Add the ScaleFactor elements
                     dictM['M_AC_Current_SF'] = 0.0
                     dictM['M_AC_Voltage_SF'] = 0.0
@@ -896,57 +668,166 @@ async def write_to_influx(dbhost, dbport, mbmeters, period, dbname, legacysuppor
                     dictM['M_AC_VAR_SF'] = 0.0
                     dictM['M_AC_PF_SF'] = 0.0
                     dictM['M_Energy_W_SF'] = 0.0
-
                     publish_metrics(dictM, 'meter', metriclabel, x, legacysupport)
-
-                    datapoint['time'] = str(datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat())
-
+                    datapoint['time'] = str(datetime.datetime.now(datetime.UTC).isoformat())
                     logger.debug(f'Meter: {metriclabel}')
                     for j, k in dictM.items():
                         logger.debug(f'  {j}: {k}')
-                        
                     logger.debug(f'Writing to Influx: {str(datapoint)}')
-                    await solar_client.write(datapoint)
+                    try:
+                        write_point(datapoint)
+                        logger.info(f'Wrote Meter {x} ({metriclabel}) datapoint to Influx.')
+                    except Exception as e:
+                        logger.error(f'Failed to write meter {x} ({metriclabel}) data to InfluxDB: {e}')
 
                 else:
-                    # Error during data receive
-                    if client.last_error() == 2:
-                        logger.error(f'Failed to connect to SolarEdge inverter {client.host()}!')
-                    elif client.last_error() == 3 or client.last_error() == 4:
-                        logger.error('Send or receive error!')
-                    elif client.last_error() == 5:
-                        logger.error('Timeout during send or receive operation!')
-                    await asyncio.sleep(period)
+                    continue
+     
+            for x in range(1, mbbatteries+1):
+                # Now loop through this for each battery that is attached.
+                logger.debug(f'Battery={str(x)}')
+                reg_block = {}
+                dictB = {}
+
+                # Start point is different for each battery
+                if x==1:
+                    reg_block = await read_regs(57666, 72, f"battery{x}")
+                if x==2:
+                    reg_block = await read_regs(57922, 72, f"battery{x}")
+                if x==3:
+                    reg_block = await read_regs(58434, 72, f"battery{x}")
+                if reg_block:
+                    logger.debug(f'meter reg_block: {str(reg_block)}')
                 
-        except InfluxDBWriteError as e:
-            logger.error(f'Failed to write to InfluxDb: {e}')
+                    # Set the Label to use for the Battery Metrics for Prometheus
+                    metriclabel = dictBattery[x-1]
+                    # Clear data from inverter, otherwise we publish that again!
+                    datapoint = {
+                        'measurement': dictBattery[x-1],
+                        'fields': {}
+                    }
+                    
+                    # Battery Rated Energy
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[0:2], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Rated_Energy'
+                    dictB[fooName] = fooVal
+                    # Battery Max Charge Continues Power
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[2:4], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Max_Charge_Continues_Power'
+                    dictB[fooName] = fooVal
+                    # Battery Max Discharge Continues Power
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[4:6], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Max_Discharge_Continues_Power'
+                    dictB[fooName] = fooVal
+                    # Battery Max Charge Peak Power
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[6:8], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Max_Charge_Peak_Power'
+                    dictB[fooName] = fooVal
+                    # Battery Max Discharge Peak Power
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[8:10], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Max_Discharge_Peak_Power'
+                    dictB[fooName] = fooVal
+                    # Battery Average Temperature
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[42:44], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Average_Temperature'
+                    dictB[fooName] = fooVal
+                    # Battery Max Temperature
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[44:46], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Max_Temperature'
+                    dictB[fooName] = fooVal
+                    # Battery Instantaneous Voltage
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[46:48], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Instantaneous_Voltage'
+                    dictB[fooName] = fooVal
+                    # Battery Instantaneous Current
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[48:50], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Instantaneous_Current'
+                    dictB[fooName] = fooVal
+                    # Battery Instantaneous Power
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[50:52], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Instantaneous_Power'
+                    dictB[fooName] = fooVal
+                    # Battery Lifetime Export Energy Counter
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[52:56], ModbusClientMixin.DATATYPE.UINT64, word_order="little")
+                    fooName = 'B_Lifetime_Export_Energy_Counter'
+                    dictB[fooName] = fooVal
+                    # Battery Lifetime Import Energy Counter
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[56:60], ModbusClientMixin.DATATYPE.UINT64, word_order="little")
+                    fooName = 'B_Lifetime_Import_Energy_Counter'
+                    dictB[fooName] = fooVal
+                    # Battery Max Energy
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[60:62], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Max_Energy'
+                    dictB[fooName] = fooVal
+                    # Battery Available Energy
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[62:64], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_Available_Energy'
+                    dictB[fooName] = fooVal
+                    # Battery State of Health
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[64:66], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_State_of_Health'
+                    dictB[fooName] = fooVal
+                    # Battery State of Energy
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[66:68], ModbusClientMixin.DATATYPE.FLOAT32, word_order="little")
+                    fooName = 'B_State_of_Energy'
+                    dictB[fooName] = fooVal
+                    # Battery Status
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[68:70], ModbusClientMixin.DATATYPE.UINT32, word_order="little")
+                    fooName = 'B_Status'
+                    dictB[fooName] = fooVal
+                    # Battery Status Internal
+                    fooVal = ModbusClientMixin.convert_from_registers(reg_block[70:72], ModbusClientMixin.DATATYPE.UINT32, word_order="little")
+                    fooName = 'B_Status_Internal'
+                    dictB[fooName] = fooVal
+                    publish_metrics(dictB, 'battery', metriclabel, x, legacysupport)
+                    datapoint['time'] = str(datetime.datetime.now(datetime.UTC).isoformat())
+                    logger.debug(f'Battery: {metriclabel}')
+                    for j, k in dictB.items():
+                        logger.debug(f'  {j}: {k}')
+                    logger.debug(f'Writing to Influx: {str(datapoint)}')
+                    try:
+                        write_point(datapoint)
+                        logger.info(f'Wrote Battery {x} ({metriclabel}) datapoint to Influx.')
+                    except Exception as e:
+                        logger.error(f'Failed to write battery {x} ({metriclabel}) data to InfluxDB: {e}')
+
+                else:
+                    continue
+           
+        # InfluxDBWriteError no longer exists; remove this except block
         except IOError as e:
             logger.error(f'I/O exception during operation: {e}')
         except Exception as e:
             logger.error(f'Unhandled exception: {e}')
 
+        if once:
+            logger.info('Single poll cycle complete (--once); exiting.')
+            break
+
         await asyncio.sleep(period)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--influx_server', default='192.168.192.41')
+    parser.add_argument('--influx_server', default='localhost')
     parser.add_argument('--influx_port', type=int, default=8086)
-    parser.add_argument('--influx_database', default='solaredgetemp')
-    parser.add_argument('--inverter_port', type=int, default=1502, help='ModBus TCP port number to use')
+    parser.add_argument('--influx_database', default='solaredge')
+    parser.add_argument('--influx_user', help='InfluxDB username')
+    parser.add_argument('--influx_pass', help='InfluxDB password')
+    parser.add_argument('--inverter_port', type=int, default=502, help='ModBus TCP port number to use')
     parser.add_argument('--unitid', type=int, default=1, help='ModBus unit id to use in communication')
     parser.add_argument('--meters', type=int, default=0, help='Number of ModBus meters attached to inverter (0-3)')
+    parser.add_argument('--batteries', type=int, default=0, help='Number of ModBus batteries attached to inverter (0-2)')
     parser.add_argument('--prometheus_exporter_port', type=int, default=2112, help='Port on which the prometheus exporter will listen on')
     parser.add_argument('--interval', type=int, default=5, help='Time (seconds) between polling')
     parser.add_argument('--legacy_support', type=bool, default=False, help='Set to true so Meter 1 prometheus metrics start with "M_" vs "M1_"')
     parser.add_argument('inverter_ip', metavar='SolarEdge IP', help='IP address of the SolarEdge inverter to monitor')
     parser.add_argument('--debug', '-d', action='count')
+    parser.add_argument('--once', action='store_true', help='Run a single poll cycle and exit, instead of looping every --interval seconds (useful for interactive debugging)')
     args = parser.parse_args()
 
-    logging.basicConfig()
+    logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
     if args.debug and args.debug >= 1:
         logging.getLogger('solaredge').setLevel(logging.DEBUG)
-    if args.debug and args.debug == 2:
-        logging.getLogger('aioinflux').setLevel(logging.DEBUG)
 
     print(f'*' * 60)
     print(f'* Starting parameters')
@@ -956,8 +837,8 @@ if __name__ == '__main__':
     print(f'InfluxDB:\tServer: {args.influx_server}:{args.influx_port}\n\t\tDatabase: {args.influx_database}')
     print(f'Prometheus:\tExporter Port: {args.prometheus_exporter_port}\n')
     print(f'Legacy Support:\t{args.legacy_support}\n')
-    logger.debug('Starting Prometheus exporter on port {args.prometheus_exporter_port}...')
+    logger.debug(f'Starting Prometheus exporter on port {args.prometheus_exporter_port}...')
     start_http_server(args.prometheus_exporter_port)
     #define_prometheus_metrics(args.meters)
     logger.debug('Running eventloop')
-    asyncio.get_event_loop().run_until_complete(write_to_influx(args.influx_server, args.influx_port, args.meters, args.interval, args.influx_database, args.legacy_support))
+    asyncio.run(write_to_influx(args.influx_server, args.influx_port, args.meters, args.batteries, args.interval, args.influx_database, args.legacy_support, args.influx_user, args.influx_pass, args.once))
